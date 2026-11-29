@@ -4,11 +4,12 @@ using System.Text;
 using System.Text.Json;
 
 /// <summary>
-/// Web search for Ari, through SearXNG. By default the plugin runs SearXNG itself in Docker (container "ari-searxng" on
-/// 127.0.0.1:8085, settings in this plugin's folder); with "Use my own SearXNG" it sends searches to an address you give instead.
+/// Web search for Ari, through SearXNG. By default the plugin installs SearXNG natively (its own Python environment) and runs it on
+/// 127.0.0.1:8085 while the plugin is on; "Run SearXNG in Docker" runs it in a container ("ari-searxng") instead, and with
+/// "Use my own SearXNG" it sends searches to an address you give. Settings live in this plugin's folder.
 /// Reading pages is not part of it: fetch_page and the browser are built into ARI.
 /// </summary>
-[Plugin("Web Search", "Lets Ari search the web through SearXNG. Runs SearXNG for you in Docker, or uses one you already have.")]
+[Plugin("Web Search", "Lets Ari search the web through SearXNG. Installs and runs SearXNG for you, or uses one you already have.")]
 public class WebSearchPlugin : ScriptPlugin
 {
     internal const string Container = "ari-searxng";
@@ -20,9 +21,22 @@ public class WebSearchPlugin : ScriptPlugin
 
     public override IReadOnlyList<PluginSetting> Settings { get; } =
     [
-        new("own", "Use my own SearXNG", PluginSettingType.Toggle, "Off: the plugin runs SearXNG for you in Docker (Docker must be installed). On: it uses the address below."),
+        new("own", "Use my own SearXNG", PluginSettingType.Toggle, "Off: the plugin installs and runs SearXNG for you. On: it uses the address below."),
+        new("docker", "Run SearXNG in Docker", PluginSettingType.Toggle, "Off (default): SearXNG is installed natively in its own Python environment, nothing else needed. On: it runs in a Docker container instead (Docker must be installed). Ignored with your own SearXNG."),
         new("url", "My SearXNG address", PluginSettingType.Text, "Only with \"Use my own SearXNG\" on, e.g. http://192.168.1.50:8080. Its JSON output must be switched on (search: formats: json).", "http://localhost:8080"),
+        new("engines", "Search engines, in order", PluginSettingType.Text, "Tried one at a time: the first that finds relevant results answers, and the next is only asked if it fails or is blocked. Comma separated, using SearXNG's engine names. Empty uses the default order; \"all\" asks every engine at once. With your own SearXNG, these engines must be switched on there.", DefaultEngines),
     ];
+
+    internal const string DefaultEngines = "google cse, startpage, mojeek";
+
+    /// <summary>The engines to try in order, from the setting (the default when it is empty); \"all\" gives an empty list, meaning every engine at once.</summary>
+    internal static List<string> EngineOrder(WebSearchPlugin? plugin)
+    {
+        string raw = plugin?.Text("engines").Trim() ?? "";
+        if (raw.Length == 0) raw = DefaultEngines;
+        if (raw.Equals("all", StringComparison.OrdinalIgnoreCase)) return [];
+        return raw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
 
     public override string ToolsDescription => "search_web: search the web for current results.";
 
@@ -35,10 +49,15 @@ public class WebSearchPlugin : ScriptPlugin
             if (!(Uri.TryCreate(url, UriKind.Absolute, out Uri? u) && (u.Scheme == "http" || u.Scheme == "https")))
                 throw new Exception("Set your SearXNG address first, starting with http:// or https://.");
         }
-        else
+        else if (Flag("docker"))
         {
             StatusText = "Starting SearXNG in Docker…";
             await Docker.EnsureSearXng(PluginFolder);
+            url = $"http://127.0.0.1:{Port}";
+        }
+        else
+        {
+            await Native.EnsureRunning(PluginFolder, text => StatusText = text);
             url = $"http://127.0.0.1:{Port}";
         }
 
@@ -50,13 +69,15 @@ public class WebSearchPlugin : ScriptPlugin
     protected override async Task OnStop()
     {
         Endpoint = null;
-        if (!Flag("own")) await Docker.Stop();
+        if (Flag("own")) return;
+        if (Flag("docker")) await Docker.Stop();
+        else Native.Stop();
     }
 
     private static async Task WaitForJson(string url)
     {
         using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(10) };
-        DateTime giveUp = DateTime.UtcNow.AddSeconds(60);   // a fresh container takes a few seconds to answer
+        DateTime giveUp = DateTime.UtcNow.AddSeconds(90);   // a fresh start takes a few seconds to answer
         string last = "";
         while (DateTime.UtcNow < giveUp)
         {
@@ -88,13 +109,24 @@ internal static class Docker
                 ? "Docker isn't running. Start it (sudo systemctl start docker), then switch this plugin off and on."
                 : "Docker Desktop didn't start within a minute. Start it, then switch this plugin off and on.");
 
-        (int running, string state, _) = await Run(docker, $"inspect -f {{{{.State.Running}}}} {WebSearchPlugin.Container}");
-        if (running == 0 && state.Trim() == "true") return;
-        if (running == 0) { await RunOrThrow(docker, $"start {WebSearchPlugin.Container}"); return; }
-
         string settings = Path.Combine(pluginFolder, "searxng");
         Directory.CreateDirectory(settings);
-        WriteSettings(settings);
+        bool changed = WriteSettings(settings, native: false);
+
+        (int exists, string state, _) = await Run(docker, $"inspect -f {{{{.State.Running}}}} {WebSearchPlugin.Container}");
+        if (exists == 0)
+        {
+            // A container of that name reading its settings from somewhere else (the one older ARI versions ran) is replaced, so the
+            // plugin's settings are the ones in use.
+            (_, string mount, _) = await Run(docker, $"inspect -f \"{{{{range .Mounts}}}}{{{{if eq .Destination \\\"/etc/searxng\\\"}}}}{{{{.Source}}}}{{{{end}}}}{{{{end}}}}\" {WebSearchPlugin.Container}");
+            if (Path.GetFullPath(mount.Trim().TrimEnd('/')) == Path.GetFullPath(settings))
+            {
+                if (state.Trim() != "true") await RunOrThrow(docker, $"start {WebSearchPlugin.Container}");
+                else if (changed) await RunOrThrow(docker, $"restart {WebSearchPlugin.Container}");
+                return;
+            }
+            await RunOrThrow(docker, $"rm -f {WebSearchPlugin.Container}");
+        }
 
         await RunOrThrow(docker, $"pull {WebSearchPlugin.Image}");
         await RunOrThrow(docker,
@@ -163,16 +195,23 @@ internal static class Docker
         return (p.ExitCode, await output, await error);
     }
 
-    private static void WriteSettings(string dir)
+    /// <summary>Writes the SearXNG settings the plugin runs with. The file is the plugin's own, so it is rewritten on every start (keeping its
+    /// secret key) and an update to the engine list reaches existing installs. Returns whether it changed. Google CSE answers reliably; Startpage and Mojeek are switched
+    /// back on (SearXNG ships them off because they can ask for a proof-of-work CAPTCHA) as fallbacks; Bing, Brave and DuckDuckGo are off
+    /// because self-hosted searches are blocked by them almost every time.</summary>
+    internal static bool WriteSettings(string dir, bool native)
     {
         string path = Path.Combine(dir, "settings.yml");
-        if (File.Exists(path)) return;
-        string secret = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        File.WriteAllText(path, $"""
+        string before = File.Exists(path) ? File.ReadAllText(path) : "";
+        string secret = File.Exists(path) && System.Text.RegularExpressions.Regex.Match(File.ReadAllText(path), "secret_key: \"([0-9a-f]+)\"") is { Success: true } m
+            ? m.Groups[1].Value
+            : Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        string text = $"""
+            # Written by ARI's Web Search plugin on every start: edit the engine order on the plugin's page, not here.
             use_default_settings: true
 
             server:
-              secret_key: "{secret}"
+              secret_key: "{secret}"{(native ? $"\n  port: {WebSearchPlugin.Port}\n  bind_address: \"127.0.0.1\"" : "")}
               limiter: false
               image_proxy: false
 
@@ -182,15 +221,151 @@ internal static class Docker
                 - json
 
             engines:
+              - name: google cse
+                disabled: false
+              - name: startpage
+                inactive: false
+                disabled: false
+              - name: mojeek
+                inactive: false
+                disabled: false
               - name: bing
-                engine: bing
-                disabled: false
-              - name: duckduckgo
-                engine: duckduckgo
-                disabled: false
+                disabled: true
               - name: brave
-                engine: brave
-                disabled: false
-            """);
+                disabled: true
+              - name: duckduckgo
+                disabled: true
+              - name: wikidata
+                disabled: true
+            """;
+        if (text == before) return false;
+        File.WriteAllText(path, text);
+        return true;
+    }
+}
+
+/// <summary>Runs SearXNG natively for the plugin: a Python 3.12 environment ARI downloads (~/ARI/venvs/searxng) with SearXNG's source at a
+/// pinned commit, started as "python -m searx.webapp" on 127.0.0.1:8085 while the plugin is on and stopped when it is switched off. Its
+/// output goes to searxng.log in the plugin's folder. A SearXNG already answering on the port (left from an earlier run) is used as it is.</summary>
+internal static class Native
+{
+    // SearXNG has no releases; this is the commit the plugin was tested against. Changing it reinstalls on the next start.
+    internal const string Commit = "d96f0ec9bbb8555bd379334a4adcbd1dc06575d5";
+    private const string PythonVersion = "3.12";
+
+    private static string Root   => Path.Combine(Paths.AppData, "venvs", "searxng");
+    private static string Src    => Path.Combine(Root, "src");
+    private static string Python => Path.Combine(Root, OperatingSystem.IsWindows() ? @"Scripts\python.exe" : "bin/python");
+    private static string Marker => Path.Combine(Root, ".ari-searxng-" + Commit[..10]);
+
+    private static Process? process;
+    private static readonly SemaphoreSlim gate = new(1, 1);
+
+    public static async Task EnsureRunning(string pluginFolder, Action<string> status)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (process is { HasExited: false }) return;
+            if (await Answers()) return;
+
+            if (!File.Exists(Marker))
+            {
+                status("Installing SearXNG (the first start takes a few minutes)…");
+                await Install();
+            }
+
+            string settings = Path.Combine(pluginFolder, "searxng");
+            Directory.CreateDirectory(settings);
+            Docker.WriteSettings(settings, native: true);
+
+            status("Starting SearXNG…");
+            // Output goes to searxng.log, not a pipe: if ARI stops without switching the plugin off, the SearXNG left running keeps
+            // working (writing to a pipe nobody reads would break it) and the next start reuses it.
+            string logFile = Path.Combine(pluginFolder, "searxng.log");
+            File.WriteAllText(logFile, $"--- started by ARI {DateTime.Now:yyyy-MM-dd HH:mm:ss} ---\n");
+            ProcessStartInfo psi;
+            if (OperatingSystem.IsWindows())
+            {
+                psi = new(Python) { CreateNoWindow = true };
+                psi.ArgumentList.Add("-m"); psi.ArgumentList.Add("searx.webapp");
+            }
+            else
+            {
+                psi = new("/bin/sh");
+                foreach (string a in new[] { "-c", "exec \"$@\" >> \"$ARI_LOG\" 2>&1", "sh", Python, "-m", "searx.webapp" }) psi.ArgumentList.Add(a);
+                psi.Environment["ARI_LOG"] = logFile;
+            }
+            psi.WorkingDirectory = Src;
+            psi.UseShellExecute = false;
+            psi.Environment["SEARXNG_SETTINGS_PATH"] = Path.Combine(settings, "settings.yml");
+            psi.Environment["PYTHONPATH"] = Src;
+            Process started = Process.Start(psi)!;
+            process = started;
+
+            await Task.Delay(1500);
+            if (started.HasExited)
+                throw new Exception($"SearXNG stopped as soon as it started (exit code {started.ExitCode}). See searxng.log in the plugin's folder.");
+        }
+        finally { gate.Release(); }
+    }
+
+    public static void Stop()
+    {
+        try { if (process is { HasExited: false }) process.Kill(entireProcessTree: true); } catch { }
+        process = null;
+    }
+
+    private static async Task<bool> Answers()
+    {
+        try
+        {
+            using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(3) };
+            return (await http.GetStringAsync($"http://127.0.0.1:{WebSearchPlugin.Port}/search?q=test&format=json")).TrimStart().StartsWith("{");
+        }
+        catch { return false; }
+    }
+
+    private static async Task Install()
+    {
+        Directory.CreateDirectory(Root);
+        if (!File.Exists(Python))
+            await Exec(await PythonRuntime.Ensure(PythonVersion), ["-m", "venv", Root], null, 300);
+
+        // The source at the pinned commit, replacing any older copy.
+        string zip = Path.Combine(Root, "searxng.zip"), unpacked = Path.Combine(Root, "unpacked");
+        using (HttpClient http = new() { Timeout = TimeSpan.FromMinutes(5) })
+            await File.WriteAllBytesAsync(zip, await http.GetByteArrayAsync($"https://github.com/searxng/searxng/archive/{Commit}.zip"));
+        if (Directory.Exists(unpacked)) Directory.Delete(unpacked, true);
+        System.IO.Compression.ZipFile.ExtractToDirectory(zip, unpacked);
+        if (Directory.Exists(Src)) Directory.Delete(Src, true);
+        Directory.Move(Directory.GetDirectories(unpacked).Single(), Src);
+        Directory.Delete(unpacked, true);
+        File.Delete(zip);
+
+        await Exec(Python, ["-m", "pip", "install", "-q", "--disable-pip-version-check", "-U", "pip", "setuptools", "wheel", "pyyaml", "msgspec", "typing_extensions"], null, 600);
+        await Exec(Python, ["-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", Path.Combine(Src, "requirements.txt")], null, 900);
+
+        foreach (string old in Directory.GetFiles(Root, ".ari-searxng-*")) File.Delete(old);
+        File.WriteAllText(Marker, Commit);
+    }
+
+    private static async Task Exec(string exe, string[] args, string? cwd, int timeoutSeconds)
+    {
+        ProcessStartInfo psi = new(exe) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        if (cwd is not null) psi.WorkingDirectory = cwd;
+        foreach (string a in args) psi.ArgumentList.Add(a);
+        using Process p = Process.Start(psi)!;
+        Task<string> output = p.StandardOutput.ReadToEndAsync();
+        Task<string> error  = p.StandardError.ReadToEndAsync();
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(timeoutSeconds));
+        try { await p.WaitForExitAsync(cts.Token); }
+        catch (OperationCanceledException) { try { p.Kill(true); } catch { } throw new Exception($"{Path.GetFileName(exe)} {args.FirstOrDefault()} took too long."); }
+        if (p.ExitCode != 0)
+        {
+            string err = (await error).Trim();
+            throw new Exception($"Setting up SearXNG failed: {(err.Length > 400 ? err[^400..] : err)}");
+        }
+        await output;
     }
 }

@@ -2,7 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 
-/// <summary>search_web: asks SearXNG and returns numbered results ("[1] Title / URL: … / snippet"). Results that share no word with the
+/// <summary>search_web: asks SearXNG, one engine at a time in the order set on the plugin's page, and returns numbered results ("[1] Title / URL: … / snippet"). Results that share no word with the
 /// query are dropped, because engines pad an empty answer with unrelated pages. Card "web_search" makes ARI draw the search card and count
 /// the call against her search budget; a result starting "No relevant results for" tells ARI the search found nothing.</summary>
 [Tool("search_web", "Search the web for current results (titles, URLs, snippets). Search a thing by its exact name ('Qwen3.6-35B-A3B'), short and one subject at a time, without filler like 'model' or 'vs'. Add site:reddit.com for opinions. Then read the best pages with fetch_page rather than searching again.",
@@ -26,40 +26,47 @@ public class SearchWeb : Tool
         if (ScriptPlugin.Get("websearch") is not WebSearchPlugin { Endpoint: { } endpoint })
             return "Web search isn't available right now: SearXNG is still starting or isn't reachable. See the Web Search plugin's page.";
 
-        string json;
-        try { json = await Http.GetStringAsync($"{endpoint}/search?q={Uri.EscapeDataString(query)}&format=json&pageno=1", Cancelled); }
-        catch (Exception ex) { return $"Search unavailable: {ex.Message}."; }
-
-        using JsonDocument doc = JsonDocument.Parse(json);
-        if (!doc.RootElement.TryGetProperty("results", out JsonElement results)) return "No results returned.";
-        string health = EngineHealth(doc.RootElement, results);
-
+        // Engines are tried one at a time, in the order set on the plugin's page: the first that returns relevant results answers. An empty
+        // list asks SearXNG for all its engines at once, as before.
+        List<string> order = WebSearchPlugin.EngineOrder(ScriptPlugin.Get("websearch") as WebSearchPlugin);
+        List<string> tried = new();
         List<string> terms = DistinctiveTerms(query);
-        List<(string Title, string Url, string Snippet)> kept = new();
-        int dropped = 0;
-        foreach (JsonElement r in results.EnumerateArray())
-        {
-            string title   = r.TryGetProperty("title", out JsonElement t) ? t.GetString() ?? "" : "";
-            string url     = r.TryGetProperty("url", out JsonElement u) ? u.GetString() ?? "" : "";
-            string snippet = r.TryGetProperty("content", out JsonElement c) ? c.GetString() ?? "" : "";
-            if (terms.Count > 0 && !terms.Any(term => $"{title} {url} {snippet}".Contains(term, StringComparison.OrdinalIgnoreCase))) { dropped++; continue; }
-            if (kept.Count < count) kept.Add((title, url, snippet));
-        }
+        int droppedTotal = 0;
 
-        StringBuilder sb = new();
-        if (kept.Count == 0)
+        foreach (string engine in order.Count > 0 ? order : [""])
         {
-            sb.AppendLine($"No relevant results for \"{query}\".");
-            if (dropped > 0)
-                sb.AppendLine($"{dropped} result(s) came back but none mentioned the search terms at all — that is the search engine padding an empty result set, not evidence about the subject.");
-            sb.AppendLine();
-            sb.AppendLine("Do NOT rewrite this query and search again — rephrasing an unindexed term returns the same filler. " +
-                          "Do NOT conclude the term is a typo, misremembered, or non-existent: a search finding nothing is a fact about the index, not about the world, " +
-                          "and the term is very likely newer than your training data. Either search the exact canonical identifier if you have not yet " +
-                          "(e.g. 'Qwen3.6-35B-A3B' rather than 'Qwen 3.6 35B A3B'), or tell the user plainly that your search found nothing and ask them for a source.");
-        }
-        else
-        {
+            string url = $"{endpoint}/search?q={Uri.EscapeDataString(query)}&format=json&pageno=1" + (engine.Length > 0 ? $"&engines={Uri.EscapeDataString(engine)}" : "");
+            string json;
+            try { json = await Http.GetStringAsync(url, Cancelled); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { tried.Add($"{Label(engine)} ({ex.Message})"); continue; }
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            if (!root.TryGetProperty("results", out JsonElement results)) { tried.Add($"{Label(engine)} (no results)"); continue; }
+
+            List<(string Title, string Url, string Snippet)> kept = new();
+            int dropped = 0;
+            foreach (JsonElement r in results.EnumerateArray())
+            {
+                // With one engine asked for, SearXNG can still answer from another; only that engine's results count here.
+                if (engine.Length > 0 && !FromEngine(r, engine)) continue;
+                string title   = r.TryGetProperty("title", out JsonElement t) ? t.GetString() ?? "" : "";
+                string link    = r.TryGetProperty("url", out JsonElement u) ? u.GetString() ?? "" : "";
+                string snippet = r.TryGetProperty("content", out JsonElement c) ? c.GetString() ?? "" : "";
+                if (terms.Count > 0 && !terms.Any(term => $"{title} {link} {snippet}".Contains(term, StringComparison.OrdinalIgnoreCase))) { dropped++; continue; }
+                if (kept.Count < count) kept.Add((title, link, snippet));
+            }
+            droppedTotal += dropped;
+
+            if (kept.Count == 0)
+            {
+                string why = Unresponsive(root, engine) is { Length: > 0 } reason ? reason : dropped > 0 ? "nothing relevant" : "no results";
+                tried.Add($"{Label(engine)} ({why})");
+                continue;
+            }
+
+            StringBuilder sb = new();
             for (int i = 0; i < kept.Count; i++)
             {
                 sb.AppendLine($"[{i + 1}] {kept[i].Title}");
@@ -68,9 +75,43 @@ public class SearchWeb : Tool
                 sb.AppendLine();
             }
             if (dropped > 0) sb.AppendLine($"({dropped} unrelated result(s) hidden — they matched none of the search terms.)");
+            if (engine.Length > 0) sb.AppendLine($"(via {engine}{(tried.Count > 0 ? $"; tried first: {string.Join(", ", tried)}" : "")})");
+            else if (EngineHealth(root, results) is { Length: > 0 } health) { sb.AppendLine(); sb.Append(health); }
+            return sb.ToString().TrimEnd();
         }
-        if (health.Length > 0) { sb.AppendLine(); sb.Append(health); }
-        return sb.ToString().TrimEnd();
+
+        StringBuilder none = new();
+        none.AppendLine($"No relevant results for \"{query}\".");
+        if (droppedTotal > 0)
+            none.AppendLine($"{droppedTotal} result(s) came back but none mentioned the search terms at all — that is the search engine padding an empty result set, not evidence about the subject.");
+        none.AppendLine();
+        none.AppendLine("Do NOT rewrite this query and search again — rephrasing an unindexed term returns the same filler. " +
+                        "Do NOT conclude the term is a typo, misremembered, or non-existent: a search finding nothing is a fact about the index, not about the world, " +
+                        "and the term is very likely newer than your training data. Either search the exact canonical identifier if you have not yet " +
+                        "(e.g. 'Qwen3.6-35B-A3B' rather than 'Qwen 3.6 35B A3B'), or tell the user plainly that your search found nothing and ask them for a source.");
+        if (tried.Any(t => !t.EndsWith("(nothing relevant)") && !t.EndsWith("(no results)")))
+            none.AppendLine().Append($"[Search degraded: tried {string.Join(", ", tried)}. Treat a missing result as this tool failing, not as proof something does not exist, " +
+                                     "and tell the user your search is rate limited so they know why the answer is thin.]");
+        return none.ToString().TrimEnd();
+    }
+
+    private static string Label(string engine) => engine.Length > 0 ? engine : "all engines";
+
+    private static bool FromEngine(JsonElement result, string engine)
+    {
+        if (result.TryGetProperty("engines", out JsonElement list) && list.ValueKind == JsonValueKind.Array)
+            return list.EnumerateArray().Any(e => string.Equals(e.GetString(), engine, StringComparison.OrdinalIgnoreCase));
+        return result.TryGetProperty("engine", out JsonElement one) && string.Equals(one.GetString(), engine, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Why SearXNG says this engine didn't answer ("CAPTCHA", "too many requests"), or "" if it isn't listed as down.</summary>
+    private static string Unresponsive(JsonElement root, string engine)
+    {
+        if (!root.TryGetProperty("unresponsive_engines", out JsonElement down) || down.ValueKind != JsonValueKind.Array) return "";
+        foreach (JsonElement e in down.EnumerateArray())
+            if (e.ValueKind == JsonValueKind.Array && e.GetArrayLength() > 0 && string.Equals(e[0].GetString(), engine, StringComparison.OrdinalIgnoreCase))
+                return e.GetArrayLength() > 1 ? e[1].GetString() ?? "down" : "down";
+        return "";
     }
 
     // Words with no identifying power: without them "Qwen3.6 model" is judged on "qwen3.6" alone.

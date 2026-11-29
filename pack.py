@@ -7,7 +7,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 manifest = {
     "id": "websearch",
     "name": "Web Search",
-    "description": "Lets Ari search the web through SearXNG. Runs SearXNG for you in Docker, or uses one you already have.",
+    "description": "Lets Ari search the web through SearXNG. Installs and runs SearXNG for you, or uses one you already have.",
     "author": "first-party",
     "version": version,
 }
